@@ -1,0 +1,4 @@
+/target
+/.synapse-check
+/.synapse-security
+**/*.rs.bk
