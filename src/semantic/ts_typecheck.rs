@@ -4,7 +4,7 @@
 //! - `node_modules` `.d.ts` 인덱스 기반 외부 패키지 named import 실존 검증
 //! - 함수 호출 인자 수 및 타입 불일치 검증
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::config::RuleCategory;
 use crate::diagnostic::{extract_line_snippet, Diagnostic, Severity, Span};
@@ -148,8 +148,181 @@ struct VarBinding {
     is_const: bool,
 }
 
+/// 중괄호 블록(`{ ... }`) 기반 렉시컬 스코프 스택
+/// - 함수/블록 종료(`}`) 시 지역 변수(`const`/`let`)를 자동 해제해 타 스코프 오염 차단
+/// - 안쪽 스코프 선언이 바깥 스코프 변수를 자연스럽게 섀도잉
+#[derive(Debug)]
+struct ScopeStack {
+    frames: Vec<HashMap<String, VarBinding>>,
+}
+
+impl ScopeStack {
+    fn new() -> Self {
+        Self {
+            frames: vec![HashMap::new()],
+        }
+    }
+
+    fn enter_block(&mut self) {
+        self.frames.push(HashMap::new());
+    }
+
+    fn exit_block(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    fn define(&mut self, name: String, binding: VarBinding) {
+        if let Some(top) = self.frames.last_mut() {
+            top.insert(name, binding);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&VarBinding> {
+        for frame in self.frames.iter().rev() {
+            if let Some(b) = frame.get(name) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    fn depth(&self) -> usize {
+        self.frames.len().saturating_sub(1)
+    }
+}
+
+/// 줄 단위 주석·문자열·템플릿 리터럴을 인식하는 경량 렉서 상태
+#[derive(Debug, Default)]
+struct BraceLexState {
+    in_block_comment: bool,
+    in_template: bool,
+    template_expr_depth: usize,
+}
+
+#[derive(Debug, Default)]
+struct LineBraceDelta {
+    /// 줄 시작 시점의 선행 `}` 개수 (구문 검사 전에 먼저 블록 탈출)
+    leading_closes: usize,
+    /// 줄 내부의 순증가 `{` 개수
+    opens_after: usize,
+    /// 줄 내부의 순감소 `}` 개수
+    closes_after: usize,
+    /// 이 줄 시작 시점이 블록 주석 또는 템플릿 문자열 본문 내부인지 여부
+    started_in_non_code: bool,
+}
+
+impl BraceLexState {
+    fn scan_line(&mut self, raw_line: &str) -> LineBraceDelta {
+        let mut delta = LineBraceDelta {
+            started_in_non_code: self.in_block_comment || (self.in_template && self.template_expr_depth == 0),
+            ..Default::default()
+        };
+
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut seen_code_token = false;
+        let mut in_quote: Option<u8> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+
+            if self.in_block_comment {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    self.in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            if let Some(q) = in_quote {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+
+            if self.in_template && self.template_expr_depth == 0 {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    self.in_template = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    self.template_expr_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            // 라인 주석
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            // 블록 주석 시작
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                self.in_block_comment = true;
+                i += 2;
+                continue;
+            }
+
+            match b {
+                b' ' | b'\t' | b'\r' => {}
+                b'"' | b'\'' => {
+                    seen_code_token = true;
+                    in_quote = Some(b);
+                }
+                b'`' => {
+                    seen_code_token = true;
+                    self.in_template = true;
+                }
+                b'{' => {
+                    seen_code_token = true;
+                    if self.in_template && self.template_expr_depth > 0 {
+                        self.template_expr_depth += 1;
+                    } else {
+                        delta.opens_after += 1;
+                    }
+                }
+                b'}' => {
+                    if self.in_template && self.template_expr_depth > 0 {
+                        self.template_expr_depth -= 1;
+                    } else if !seen_code_token {
+                        delta.leading_closes += 1;
+                    } else if delta.opens_after > 0 {
+                        delta.opens_after -= 1;
+                    } else {
+                        delta.closes_after += 1;
+                    }
+                }
+                _ => {
+                    seen_code_token = true;
+                }
+            }
+            i += 1;
+        }
+
+        delta
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FnSig {
+    param_names: Vec<String>,
     param_types: Vec<TsType>,
     required_params: usize,
     is_variadic: bool,
@@ -185,43 +358,285 @@ fn check_single_ts_unit(
     dts_index: &DtsSymbolIndex,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut vars: HashMap<String, VarBinding> = HashMap::new();
+    let mut scopes = ScopeStack::new();
     let mut funcs: HashMap<String, FnSig> = HashMap::new();
-    let mut brace_depth: usize = 0;
+    let mut lex_state = BraceLexState::default();
+    let mut pending_fn_params: Vec<(String, TsType)> = Vec::new();
 
     for (idx, raw_line) in unit.content.lines().enumerate() {
         let line_no = idx + 1;
-        let line = strip_inline_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
+        let brace_delta = lex_state.scan_line(raw_line);
+
+        // 줄 시작 선행 `}`를 먼저 반영해 이전 블록 스코프의 지역 변수를 즉시 해제
+        for _ in 0..brace_delta.leading_closes {
+            scopes.exit_block();
         }
 
-        // 1) `.d.ts` 인덱스 기반 외부 패키지 named import 검증 (`import { Foo } from "pkg"`)
-        if line.starts_with("import ") && line.contains('{') && line.contains(" from ") {
-            if let Some(pkg) = extract_quoted_after(line, " from ") {
-                if !pkg.starts_with('.') && !pkg.starts_with("node:") && pkg != "bun" && !pkg.starts_with("bun:") {
-                    let pkg_root = normalize_pkg_name(&pkg);
-                    if dts_index.has_package(&pkg_root) {
-                        if let (Some(o), Some(c)) = (line.find('{'), line.find('}')) {
-                            if o < c {
-                                for item in line[o + 1..c].split(',') {
-                                    let clean = item
-                                        .trim()
-                                        .strip_prefix("type ")
-                                        .unwrap_or(item.trim())
-                                        .split(" as ")
-                                        .next()
-                                        .unwrap_or("")
-                                        .trim();
-                                    if !clean.is_empty() && !dts_index.has_export(&pkg_root, clean) {
+        let line = strip_inline_comment(raw_line).trim();
+        let skip_statement = brace_delta.started_in_non_code || line.is_empty();
+
+        if !skip_statement {
+            // 1) `.d.ts` 인덱스 기반 외부 패키지 named import 검증 (`import { Foo } from "pkg"`)
+            if line.starts_with("import ") && line.contains('{') && line.contains(" from ") {
+                if let Some(pkg) = extract_quoted_after(line, " from ") {
+                    if !pkg.starts_with('.') && !pkg.starts_with("node:") && pkg != "bun" && !pkg.starts_with("bun:") {
+                        let pkg_root = normalize_pkg_name(&pkg);
+                        if dts_index.has_package(&pkg_root) {
+                            if let (Some(o), Some(c)) = (line.find('{'), line.find('}')) {
+                                if o < c {
+                                    for item in line[o + 1..c].split(',') {
+                                        let clean = item
+                                            .trim()
+                                            .strip_prefix("type ")
+                                            .unwrap_or(item.trim())
+                                            .split(" as ")
+                                            .next()
+                                            .unwrap_or("")
+                                            .trim();
+                                        if !clean.is_empty() && !dts_index.has_export(&pkg_root, clean) {
+                                            diags.push(Diagnostic::new(
+                                                "TS-DTS-001",
+                                                RuleCategory::Semantic,
+                                                Severity::Warning,
+                                                &unit.path,
+                                                Span::new(line_no, 1),
+                                                format!(
+                                                    "외부 패키지 '{pkg_root}'의 .d.ts 인덱스에서 export 심볼 '{clean}'을 찾을 수 없습니다."
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) 함수 시그니처 수집 (`function foo(a: number, b?: string): boolean`)
+            let fn_body = line
+                .strip_prefix("export ")
+                .unwrap_or(line)
+                .strip_prefix("async ")
+                .unwrap_or_else(|| line.strip_prefix("export ").unwrap_or(line));
+            if let Some(rest) = fn_body.strip_prefix("function ") {
+                if let Some(name) = take_ident(rest) {
+                    if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
+                        if lp < rp {
+                            let params_str = &rest[lp + 1..rp];
+                            let sig = parse_fn_params(params_str);
+                            pending_fn_params = sig
+                                .param_names
+                                .iter()
+                                .cloned()
+                                .zip(sig.param_types.iter().cloned())
+                                .collect();
+                            funcs.insert(name, sig);
+                        }
+                    }
+                }
+            }
+
+            // 3) 변수 선언 & 명시적 타입 주석 ↔ 초기화 값 타입 검증 (`const x: number = "abc"`, `let db: Database;`)
+            let decl_line = line.strip_prefix("export ").unwrap_or(line);
+            if let Some((is_const, decl_rest)) = decl_line
+                .strip_prefix("const ")
+                .map(|r| (true, r))
+                .or_else(|| decl_line.strip_prefix("let ").map(|r| (false, r)))
+            {
+                if !decl_rest.starts_with('{') && !decl_rest.starts_with('[') {
+                    if let Some(name) = take_ident(decl_rest) {
+                        let after_name = decl_rest[name.len()..].trim();
+                        if let Some(after_colon) = after_name.strip_prefix(':') {
+                            if let Some((ty_part, expr_part)) = split_top_level_eq(after_colon) {
+                                let declared = TsType::parse(ty_part);
+                                let inferred = infer_expr_type(expr_part, &scopes);
+                                if !inferred.is_assignable_to(&declared) {
+                                    let mut d = Diagnostic::new(
+                                        "TS-TYPE-001",
+                                        RuleCategory::Semantic,
+                                        Severity::Error,
+                                        &unit.path,
+                                        Span::new(line_no, 1),
+                                        format!(
+                                            "타입 불일치: '{}' 타입은 '{}' 타입 변수 '{}'에 할당할 수 없습니다.",
+                                            inferred.display_name(),
+                                            declared.display_name(),
+                                            name
+                                        ),
+                                    );
+                                    if let Some(sn) = extract_line_snippet(&unit.content, line_no) {
+                                        d = d.with_snippet(sn);
+                                    }
+                                    diags.push(d);
+                                }
+                                scopes.define(
+                                    name,
+                                    VarBinding {
+                                        ty: declared,
+                                        is_const,
+                                    },
+                                );
+                            } else {
+                                // 초기화 식이 없는 타입 선언 (`let db: Database;`)도 현재 스코프에 정확히 등록
+                                let declared = TsType::parse(after_colon);
+                                scopes.define(
+                                    name,
+                                    VarBinding {
+                                        ty: declared,
+                                        is_const,
+                                    },
+                                );
+                            }
+                        } else if let Some(after_eq) = after_name.strip_prefix('=') {
+                            let inferred = infer_expr_type(after_eq, &scopes);
+                            scopes.define(
+                                name,
+                                VarBinding {
+                                    ty: inferred,
+                                    is_const,
+                                },
+                            );
+                        } else if !is_const {
+                            // `let x;` 형태 선언도 현재 스코프에 가변 바인딩으로 등록
+                            scopes.define(
+                                name,
+                                VarBinding {
+                                    ty: TsType::Unknown,
+                                    is_const: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            } else if scopes.depth() <= 6 {
+                // 4) 기존 변수 재할당 검사 (`const` 재할당 및 타입 불일치) — 현재 렉시컬 스코프 체인 기준
+                if let Some(name) = take_ident(line) {
+                    let after = line[name.len()..].trim();
+                    if let Some(expr) = after.strip_prefix('=') {
+                        if !expr.starts_with('=') && !expr.starts_with('>') {
+                            if let Some(binding) = scopes.lookup(&name).cloned() {
+                                if binding.is_const {
+                                    let mut d = Diagnostic::new(
+                                        "TS-TYPE-002",
+                                        RuleCategory::Semantic,
+                                        Severity::Error,
+                                        &unit.path,
+                                        Span::new(line_no, 1),
+                                        format!("상수(const) 변수 '{name}'에 값을 재할당할 수 없습니다."),
+                                    );
+                                    if let Some(sn) = extract_line_snippet(&unit.content, line_no) {
+                                        d = d.with_snippet(sn);
+                                    }
+                                    diags.push(d);
+                                } else {
+                                    let rhs_ty = infer_expr_type(expr, &scopes);
+                                    if !rhs_ty.is_assignable_to(&binding.ty) {
                                         diags.push(Diagnostic::new(
-                                            "TS-DTS-001",
+                                            "TS-TYPE-001",
                                             RuleCategory::Semantic,
-                                            Severity::Warning,
+                                            Severity::Error,
                                             &unit.path,
                                             Span::new(line_no, 1),
                                             format!(
-                                                "외부 패키지 '{pkg_root}'의 .d.ts 인덱스에서 export 심볼 '{clean}'을 찾을 수 없습니다."
+                                                "타입 불일치: '{}' 타입을 '{}' 타입 변수 '{}'에 재할당할 수 없습니다.",
+                                                rhs_ty.display_name(),
+                                                binding.ty.display_name(),
+                                                name
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5) 로컬 정의 함수 호출 시 인자 개수 & 타입 검증 — O(1) 해시 조회 (기존 O(Lines × Funcs) 제거)
+            if !funcs.is_empty()
+                && line.contains('(')
+                && !line.starts_with("function ")
+                && !line.starts_with("export function ")
+                && !line.starts_with("async function ")
+                && !line.starts_with("export async function ")
+            {
+                let bytes = line.as_bytes();
+                let mut scan = 0usize;
+                while scan < bytes.len() {
+                    let Some(rel_lp) = line[scan..].find('(') else {
+                        break;
+                    };
+                    let lp = scan + rel_lp;
+                    scan = lp + 1;
+                    if lp == 0 {
+                        continue;
+                    }
+                    // `(` 직전의 식별자 경계 역탐색
+                    let mut id_start = lp;
+                    while id_start > 0 {
+                        let b = bytes[id_start - 1];
+                        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                            id_start -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if id_start == lp {
+                        continue;
+                    }
+                    // 메서드 호출 `.foo(` 제외
+                    if id_start > 0 && bytes[id_start - 1] == b'.' {
+                        continue;
+                    }
+                    let fname = &line[id_start..lp];
+                    let Some(sig) = funcs.get(fname) else {
+                        continue;
+                    };
+                    // `function foo(` 선언 자체 제외
+                    if line[..id_start].trim_end().ends_with("function") {
+                        continue;
+                    }
+                    let rest = &line[lp + 1..];
+                    if let Some(rp) = find_matching_paren(rest) {
+                        let args_str = rest[..rp].trim();
+                        let args: Vec<String> = if args_str.is_empty() {
+                            Vec::new()
+                        } else {
+                            split_top_level(args_str, ',').unwrap_or_else(|| vec![args_str.to_string()])
+                        };
+                        if args.len() < sig.required_params
+                            || (!sig.is_variadic && args.len() > sig.param_types.len())
+                        {
+                            diags.push(Diagnostic::new(
+                                "TS-TYPE-003",
+                                RuleCategory::Semantic,
+                                Severity::Error,
+                                &unit.path,
+                                Span::new(line_no, id_start + 1),
+                                format!(
+                                    "함수 '{fname}' 인자 개수 불일치: {}-{}개 필요하지만 {}개가 전달되었습니다.",
+                                    sig.required_params,
+                                    sig.param_types.len(),
+                                    args.len()
+                                ),
+                            ));
+                        } else {
+                            for (ai, arg_expr) in args.iter().enumerate() {
+                                if let Some(expected_ty) = sig.param_types.get(ai) {
+                                    let actual_ty = infer_expr_type(arg_expr, &scopes);
+                                    if !actual_ty.is_assignable_to(expected_ty) {
+                                        diags.push(Diagnostic::new(
+                                            "TS-TYPE-004",
+                                            RuleCategory::Semantic,
+                                            Severity::Error,
+                                            &unit.path,
+                                            Span::new(line_no, id_start + 1),
+                                            format!(
+                                                "함수 '{fname}' {}번째 인자 타입 불일치: '{}' 기대, '{}' 전달됨.",
+                                                ai + 1,
+                                                expected_ty.display_name(),
+                                                actual_ty.display_name()
                                             ),
                                         ));
                                     }
@@ -233,214 +648,23 @@ fn check_single_ts_unit(
             }
         }
 
-        // 2) 함수 시그니처 수집 (`function foo(a: number, b?: string): boolean`)
-        let fn_body = line
-            .strip_prefix("export ")
-            .unwrap_or(line)
-            .strip_prefix("async ")
-            .unwrap_or_else(|| line.strip_prefix("export ").unwrap_or(line));
-        if let Some(rest) = fn_body.strip_prefix("function ") {
-            if let Some(name) = take_ident(rest) {
-                if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
-                    if lp < rp {
-                        let params_str = &rest[lp + 1..rp];
-                        let sig = parse_fn_params(params_str);
-                        funcs.insert(name, sig);
-                    }
+        // 줄 내부의 순 블록 진입/탈출 반영 (함수 본문 진입 시 파라미터를 지역 가변 바인딩으로 등록)
+        for o in 0..brace_delta.opens_after {
+            scopes.enter_block();
+            if o == 0 && !pending_fn_params.is_empty() {
+                for (pname, pty) in pending_fn_params.drain(..) {
+                    scopes.define(
+                        pname,
+                        VarBinding {
+                            ty: pty,
+                            is_const: false,
+                        },
+                    );
                 }
             }
         }
-
-        // 3) 변수 선언 & 명시적 타입 주석 ↔ 초기화 값 타입 검증 (`const x: number = "abc"`)
-        if let Some((is_const, decl_rest)) = line
-            .strip_prefix("const ")
-            .map(|r| (true, r))
-            .or_else(|| line.strip_prefix("let ").map(|r| (false, r)))
-        {
-            if !decl_rest.starts_with('{') && !decl_rest.starts_with('[') {
-                if let Some(name) = take_ident(decl_rest) {
-                    let after_name = decl_rest[name.len()..].trim();
-                    if let Some(after_colon) = after_name.strip_prefix(':') {
-                        if let Some((ty_part, expr_part)) = split_top_level_eq(after_colon) {
-                            let declared = TsType::parse(ty_part);
-                            let inferred = infer_expr_type(expr_part, &vars);
-                            if !inferred.is_assignable_to(&declared) {
-                                let mut d = Diagnostic::new(
-                                    "TS-TYPE-001",
-                                    RuleCategory::Semantic,
-                                    Severity::Error,
-                                    &unit.path,
-                                    Span::new(line_no, 1),
-                                    format!(
-                                        "타입 불일치: '{}' 타입은 '{}' 타입 변수 '{}'에 할당할 수 없습니다.",
-                                        inferred.display_name(),
-                                        declared.display_name(),
-                                        name
-                                    ),
-                                );
-                                if let Some(sn) = extract_line_snippet(&unit.content, line_no) {
-                                    d = d.with_snippet(sn);
-                                }
-                                diags.push(d);
-                            }
-                            vars.insert(
-                                name,
-                                VarBinding {
-                                    ty: declared,
-                                    is_const,
-                                },
-                            );
-                        }
-                    } else if let Some(after_eq) = after_name.strip_prefix('=') {
-                        let inferred = infer_expr_type(after_eq, &vars);
-                        vars.insert(
-                            name,
-                            VarBinding {
-                                ty: inferred,
-                                is_const,
-                            },
-                        );
-                    }
-                }
-            }
-        } else if brace_depth <= 4 {
-            // 4) 기존 변수 재할당 검사 (`const` 재할당 및 타입 불일치)
-            if let Some(name) = take_ident(line) {
-                let after = line[name.len()..].trim();
-                if let Some(expr) = after.strip_prefix('=') {
-                    if !expr.starts_with('=') && !expr.starts_with('>') {
-                        if let Some(binding) = vars.get(&name).cloned() {
-                            if binding.is_const {
-                                let mut d = Diagnostic::new(
-                                    "TS-TYPE-002",
-                                    RuleCategory::Semantic,
-                                    Severity::Error,
-                                    &unit.path,
-                                    Span::new(line_no, 1),
-                                    format!("상수(const) 변수 '{name}'에 값을 재할당할 수 없습니다."),
-                                );
-                                if let Some(sn) = extract_line_snippet(&unit.content, line_no) {
-                                    d = d.with_snippet(sn);
-                                }
-                                diags.push(d);
-                            } else {
-                                let rhs_ty = infer_expr_type(expr, &vars);
-                                if !rhs_ty.is_assignable_to(&binding.ty) {
-                                    diags.push(Diagnostic::new(
-                                        "TS-TYPE-001",
-                                        RuleCategory::Semantic,
-                                        Severity::Error,
-                                        &unit.path,
-                                        Span::new(line_no, 1),
-                                        format!(
-                                            "타입 불일치: '{}' 타입을 '{}' 타입 변수 '{}'에 재할당할 수 없습니다.",
-                                            rhs_ty.display_name(),
-                                            binding.ty.display_name(),
-                                            name
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 5) 로컬 정의 함수 호출 시 인자 개수 & 타입 검증 — O(1) 해시 조회 (기존 O(Lines × Funcs) 제거)
-        if !funcs.is_empty() && line.contains('(') && !line.starts_with("function ") && !line.starts_with("export function ") && !line.starts_with("async function ") && !line.starts_with("export async function ") {
-            let bytes = line.as_bytes();
-            let mut scan = 0usize;
-            while scan < bytes.len() {
-                let Some(rel_lp) = line[scan..].find('(') else {
-                    break;
-                };
-                let lp = scan + rel_lp;
-                scan = lp + 1;
-                if lp == 0 {
-                    continue;
-                }
-                // `(` 직전의 식별자 경계 역탐색
-                let mut id_start = lp;
-                while id_start > 0 {
-                    let b = bytes[id_start - 1];
-                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-                        id_start -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                if id_start == lp {
-                    continue;
-                }
-                // 메서드 호출 `.foo(` 제외
-                if id_start > 0 && bytes[id_start - 1] == b'.' {
-                    continue;
-                }
-                let fname = &line[id_start..lp];
-                let Some(sig) = funcs.get(fname) else {
-                    continue;
-                };
-                // `function foo(` 선언 자체 제외
-                if line[..id_start].trim_end().ends_with("function") {
-                    continue;
-                }
-                let rest = &line[lp + 1..];
-                if let Some(rp) = find_matching_paren(rest) {
-                    let args_str = rest[..rp].trim();
-                    let args: Vec<String> = if args_str.is_empty() {
-                        Vec::new()
-                    } else {
-                        split_top_level(args_str, ',').unwrap_or_else(|| vec![args_str.to_string()])
-                    };
-                    if args.len() < sig.required_params
-                        || (!sig.is_variadic && args.len() > sig.param_types.len())
-                    {
-                        diags.push(Diagnostic::new(
-                            "TS-TYPE-003",
-                            RuleCategory::Semantic,
-                            Severity::Error,
-                            &unit.path,
-                            Span::new(line_no, id_start + 1),
-                            format!(
-                                "함수 '{fname}' 인자 개수 불일치: {}-{}개 필요하지만 {}개가 전달되었습니다.",
-                                sig.required_params,
-                                sig.param_types.len(),
-                                args.len()
-                            ),
-                        ));
-                    } else {
-                        for (ai, arg_expr) in args.iter().enumerate() {
-                            if let Some(expected_ty) = sig.param_types.get(ai) {
-                                let actual_ty = infer_expr_type(arg_expr, &vars);
-                                if !actual_ty.is_assignable_to(expected_ty) {
-                                    diags.push(Diagnostic::new(
-                                        "TS-TYPE-004",
-                                        RuleCategory::Semantic,
-                                        Severity::Error,
-                                        &unit.path,
-                                        Span::new(line_no, id_start + 1),
-                                        format!(
-                                            "함수 '{fname}' {}번째 인자 타입 불일치: '{}' 기대, '{}' 전달됨.",
-                                            ai + 1,
-                                            expected_ty.display_name(),
-                                            actual_ty.display_name()
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for b in line.bytes() {
-            if b == b'{' {
-                brace_depth += 1;
-            } else if b == b'}' {
-                brace_depth = brace_depth.saturating_sub(1);
-            }
+        for _ in 0..brace_delta.closes_after {
+            scopes.exit_block();
         }
     }
 
@@ -457,7 +681,7 @@ fn check_single_ts_unit(
     }
 }
 
-fn infer_expr_type(raw_expr: &str, vars: &HashMap<String, VarBinding>) -> TsType {
+fn infer_expr_type(raw_expr: &str, scopes: &ScopeStack) -> TsType {
     let e = raw_expr.trim().trim_end_matches(';').trim();
     if e.is_empty() {
         return TsType::Unknown;
@@ -488,7 +712,7 @@ fn infer_expr_type(raw_expr: &str, vars: &HashMap<String, VarBinding>) -> TsType
         let first = split_top_level(inner, ',')
             .and_then(|v| v.into_iter().next())
             .unwrap_or_else(|| inner.to_string());
-        return TsType::Array(Box::new(infer_expr_type(&first, vars)));
+        return TsType::Array(Box::new(infer_expr_type(&first, scopes)));
     }
     // Svelte 5 `$state<T>(init)` 제네릭 추론
     if let Some(rest) = e.strip_prefix("$state<") {
@@ -498,10 +722,10 @@ fn infer_expr_type(raw_expr: &str, vars: &HashMap<String, VarBinding>) -> TsType
     }
     if let Some(rest) = e.strip_prefix("$state(") {
         if let Some(rp) = find_matching_paren(rest) {
-            return infer_expr_type(&rest[..rp], vars);
+            return infer_expr_type(&rest[..rp], scopes);
         }
     }
-    if let Some(b) = vars.get(e) {
+    if let Some(b) = scopes.lookup(e) {
         return b.ty.clone();
     }
     TsType::Unknown
@@ -510,12 +734,14 @@ fn infer_expr_type(raw_expr: &str, vars: &HashMap<String, VarBinding>) -> TsType
 fn parse_fn_params(params_str: &str) -> FnSig {
     if params_str.trim().is_empty() {
         return FnSig {
+            param_names: Vec::new(),
             param_types: Vec::new(),
             required_params: 0,
             is_variadic: false,
         };
     }
     let parts = split_top_level(params_str, ',').unwrap_or_else(|| vec![params_str.to_string()]);
+    let mut param_names = Vec::new();
     let mut param_types = Vec::new();
     let mut required_params = 0;
     let mut is_variadic = false;
@@ -524,8 +750,9 @@ fn parse_fn_params(params_str: &str) -> FnSig {
         if p.is_empty() {
             continue;
         }
-        if p.starts_with("...") {
+        if let Some(rest) = p.strip_prefix("...") {
             is_variadic = true;
+            param_names.push(take_ident(rest).unwrap_or_default());
             param_types.push(TsType::Unknown);
             continue;
         }
@@ -533,6 +760,7 @@ fn parse_fn_params(params_str: &str) -> FnSig {
         if !is_opt {
             required_params += 1;
         }
+        param_names.push(take_ident(p).unwrap_or_default());
         let ty = p
             .split_once(':')
             .map(|(_, rhs)| {
@@ -543,6 +771,7 @@ fn parse_fn_params(params_str: &str) -> FnSig {
         param_types.push(ty);
     }
     FnSig {
+        param_names,
         param_types,
         required_params,
         is_variadic,
@@ -640,5 +869,96 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
-#[allow(dead_code)]
-fn _unused_set_guard(_: &HashSet<String>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn run_ts_check(code: &str) -> Vec<Diagnostic> {
+        let unit = ParsedUnit {
+            path: PathBuf::from("test.ts"),
+            rel_path: "test.ts".to_string(),
+            lang: LanguageKind::TypeScript,
+            sha256: String::new(),
+            content: code.to_string(),
+            imports: Vec::new(),
+            symbols: Vec::new(),
+            syntax_diagnostics: Vec::new(),
+            ignore_markers: Vec::new(),
+        };
+        let dts = DtsSymbolIndex::default();
+        check_ts_project(&[unit], &dts, 1)
+    }
+
+    #[test]
+    fn fn_local_const_does_not_leak_to_outer_let() {
+        let code = r#"
+function createTestDb() {
+  const db = new Database(":memory:");
+  db.run(`CREATE TABLE t (id INT);`);
+  return db;
+}
+
+describe("suite", () => {
+  let db: Database;
+  beforeEach(() => {
+    db = createTestDb();
+  });
+});
+"#;
+        let diags = run_ts_check(code);
+        assert!(
+            !diags.iter().any(|d| d.rule_id == "TS-TYPE-002"),
+            "함수 지역 const가 외부 let에 누출되어 오탐 발생: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn inner_let_shadows_outer_const_and_outer_reassign_still_errors() {
+        let code = r#"
+const x = 1;
+{
+  let x = 2;
+  x = 3;
+}
+x = 4;
+"#;
+        let diags = run_ts_check(code);
+        let const_errs: Vec<&Diagnostic> = diags.iter().filter(|d| d.rule_id == "TS-TYPE-002").collect();
+        assert_eq!(const_errs.len(), 1, "외부 const 재할당 1건만 정확히 검출해야 함: {diags:?}");
+        assert_eq!(const_errs[0].span.line, 7);
+    }
+
+    #[test]
+    fn template_literal_braces_do_not_corrupt_scope() {
+        let code = r#"
+function render(name: string) {
+  const msg = `hello { ${name} } world {`;
+  return msg;
+}
+let msg: string;
+msg = "ok";
+"#;
+        let diags = run_ts_check(code);
+        assert!(
+            !diags.iter().any(|d| d.rule_id == "TS-TYPE-002"),
+            "템플릿 리터럴 중괄호로 스코프가 틀어지면 안 됨: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn function_param_shadows_outer_const() {
+        let code = r#"
+const count = 10;
+function bump(count: number) {
+  count = 20;
+  return count;
+}
+"#;
+        let diags = run_ts_check(code);
+        assert!(
+            !diags.iter().any(|d| d.rule_id == "TS-TYPE-002"),
+            "함수 파라미터가 외부 const를 섀도잉해야 함: {diags:?}"
+        );
+    }
+}

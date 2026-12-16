@@ -4,6 +4,8 @@
 
 pub mod pool;
 pub mod sha256;
+pub mod ts_math;
 
 pub use pool::parallel_map;
-pub use sha256::{hex_encode, sha256_hex, sha256_raw};
+pub use sha256::{hex_encode, sha256_hex, sha256_raw, Sha256Hasher};
+pub use ts_math::{compute_ema_risk_map, compute_mean_and_zscore};

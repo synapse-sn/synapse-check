@@ -153,6 +153,28 @@ pub fn extract_ignore_markers(content: &str) -> Vec<(usize, String)> {
     markers
 }
 
+/// UTF-8 BOM 및 UTF-16 LE/BE BOM 소스 파일을 안전하게 UTF-8 문자열로 디코딩
+pub fn decode_source_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// 파일 언어에 맞는 내장 무의존성 파서로 디스패치
 pub fn parse_file(
     path: &Path,
@@ -165,7 +187,7 @@ pub fn parse_file(
         return native_bin::parse_native_binary(path, rel_path, bytes, sha256);
     }
 
-    let content = String::from_utf8_lossy(bytes).into_owned();
+    let content = decode_source_bytes(bytes);
     let ignore_markers = extract_ignore_markers(&content);
 
     let mut unit = match lang {
@@ -206,17 +228,18 @@ pub fn check_delimiter_balance(
 
     let mut in_line_comment = false;
     let mut block_comment_depth: usize = 0;
-    let mut in_string: Option<u8> = None; // b'"', b'\'', b'`'
+    let mut in_string: Option<u8> = None; // b'"', b'\'' (Go 백틱 포함)
+    let mut in_js_template = false;
+    let mut template_brace_stack: Vec<usize> = Vec::new();
     let allow_nested_block = lang == LanguageKind::Rust;
-    let allow_backtick = matches!(
-        lang,
-        LanguageKind::TypeScript | LanguageKind::JavaScript | LanguageKind::Svelte | LanguageKind::Go
-    );
-    let allow_regex = matches!(
+    let allow_js_template = matches!(
         lang,
         LanguageKind::TypeScript | LanguageKind::JavaScript | LanguageKind::Svelte
     );
+    let allow_go_backtick = lang == LanguageKind::Go;
+    let allow_regex = allow_js_template;
     let mut last_sig_byte: u8 = b'\n';
+    let mut last_word = String::new();
 
     while i < n {
         let ch = bytes[i];
@@ -252,6 +275,38 @@ pub fn check_delimiter_balance(
             continue;
         }
 
+        // TS/JS/Svelte 중첩 템플릿 리터럴 (`... ${ ... `...` ... } ...`) 처리
+        if in_js_template {
+            if ch == b'\\' && i + 1 < n {
+                if bytes[i + 1] == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 2;
+                }
+                i += 2;
+                continue;
+            }
+            if ch == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                template_brace_stack.push(stack.len());
+                stack.push((b'{', Span::new(line, col + 1)));
+                in_js_template = false;
+                last_sig_byte = b'{';
+                last_word.clear();
+                i += 2;
+                col += 2;
+                continue;
+            }
+            if ch == b'`' {
+                in_js_template = false;
+                last_sig_byte = b'`';
+                last_word.clear();
+            }
+            i += 1;
+            col += 1;
+            continue;
+        }
+
         if let Some(q) = in_string {
             if ch == b'\\' && q != b'`' && i + 1 < n {
                 if bytes[i + 1] == b'\n' {
@@ -263,13 +318,10 @@ pub fn check_delimiter_balance(
                 i += 2;
                 continue;
             }
-            if ch == b'\\' && q == b'`' && lang != LanguageKind::Go && i + 1 < n {
-                i += 2;
-                col += 2;
-                continue;
-            }
             if ch == q {
                 in_string = None;
+                last_sig_byte = q;
+                last_word.clear();
             }
             i += 1;
             col += 1;
@@ -337,30 +389,48 @@ pub fn check_delimiter_balance(
                 col += 2;
                 continue;
             }
+            let prev_is_regex_keyword = matches!(
+                last_word.as_str(),
+                "return"
+                    | "case"
+                    | "throw"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "in"
+                    | "instanceof"
+                    | "of"
+                    | "yield"
+                    | "await"
+                    | "new"
+                    | "else"
+                    | "do"
+            );
             if allow_regex
-                && matches!(
-                    last_sig_byte,
-                    b'\n'
-                        | b'('
-                        | b'['
-                        | b'{'
-                        | b','
-                        | b':'
-                        | b';'
-                        | b'='
-                        | b'!'
-                        | b'&'
-                        | b'|'
-                        | b'?'
-                        | b'+'
-                        | b'-'
-                        | b'*'
-                        | b'%'
-                        | b'<'
-                        | b'>'
-                        | b'^'
-                        | b'~'
-                )
+                && (prev_is_regex_keyword
+                    || matches!(
+                        last_sig_byte,
+                        b'\n'
+                            | b'('
+                            | b'['
+                            | b'{'
+                            | b','
+                            | b':'
+                            | b';'
+                            | b'='
+                            | b'!'
+                            | b'&'
+                            | b'|'
+                            | b'?'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'%'
+                            | b'<'
+                            | b'>'
+                            | b'^'
+                            | b'~'
+                    ))
             {
                 let mut j = i + 1;
                 let mut in_class = false;
@@ -388,13 +458,20 @@ pub fn check_delimiter_balance(
                     col += j - i;
                     i = j;
                     last_sig_byte = b')';
+                    last_word.clear();
                     continue;
                 }
             }
         }
 
-        // 문자열 시작 (Rust 라이프타임 `'a` 오탐 방지)
-        if ch == b'"' || (ch == b'`' && allow_backtick) {
+        // 문자열 시작 (Rust 라이프타임 `'a` 오탐 방지, TS/JS 중첩 템플릿 리터럴 분리)
+        if ch == b'`' && allow_js_template {
+            in_js_template = true;
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if ch == b'"' || (ch == b'`' && allow_go_backtick) {
             in_string = Some(ch);
             i += 1;
             col += 1;
@@ -440,7 +517,17 @@ pub fn check_delimiter_balance(
                     _ => b'{',
                 };
                 match stack.pop() {
-                    Some((open, _)) if open == expected => {}
+                    Some((open, _)) if open == expected => {
+                        if ch == b'}' && template_brace_stack.last() == Some(&stack.len()) {
+                            template_brace_stack.pop();
+                            in_js_template = true;
+                            last_sig_byte = b'}';
+                            last_word.clear();
+                            i += 1;
+                            col += 1;
+                            continue;
+                        }
+                    }
                     Some((open, open_span)) => {
                         let mut d = Diagnostic::new(
                             "SYN002",
@@ -477,8 +564,20 @@ pub fn check_delimiter_balance(
             _ => {}
         }
 
-        if !matches!(ch, b' ' | b'\t' | b'\r') {
+        if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
+            if !last_sig_byte.is_ascii_alphanumeric() && last_sig_byte != b'_' && last_sig_byte != b'$' {
+                last_word.clear();
+            }
+            if last_word.len() < 24 {
+                last_word.push(ch as char);
+            }
             last_sig_byte = ch;
+        } else if !matches!(ch, b' ' | b'\t' | b'\r') {
+            last_word.clear();
+            last_sig_byte = ch;
+        } else if !last_word.is_empty() {
+            // 공백 뒤에 키워드가 유지되도록 last_word는 보존하고 경계만 표시
+            last_sig_byte = b' ';
         }
         i += 1;
         col += 1;
@@ -492,6 +591,16 @@ pub fn check_delimiter_balance(
             path,
             Span::new(line, 1),
             "닫히지 않은 블록 주석(/* ... */)이 있습니다.",
+        ));
+    }
+    if in_js_template {
+        diags.push(Diagnostic::new(
+            "SYN001",
+            RuleCategory::Syntax,
+            Severity::Error,
+            path,
+            Span::new(line, 1),
+            "닫히지 않은 템플릿 문자열 리터럴(`)이 있습니다.",
         ));
     }
     if let Some(q) = in_string {
@@ -520,4 +629,53 @@ pub fn check_delimiter_balance(
     }
 
     diags
+}
+
+#[cfg(test)]
+mod delimiter_tests {
+    use super::*;
+
+    #[test]
+    fn nested_js_template_literals_are_balanced() {
+        let code = r#"
+const lines = [
+  `- **수정 대상 파일**: ${report.triggerFiles.map((f) => `\`${f}\``).join(', ')}`,
+  `  - \`${art}\``,
+];
+"#;
+        let diags = check_delimiter_balance(Path::new("nested.ts"), code, LanguageKind::TypeScript);
+        assert!(diags.is_empty(), "중첩 템플릿 리터럴 오탐: {diags:?}");
+    }
+
+    #[test]
+    fn regex_after_return_keyword_is_skipped() {
+        let code = r#"
+function isTableCaptionText(text: string): boolean {
+  return /^(?:\[?\s*표\s*[\dⅠ-Ⅹ-]|<\s*표\s*[\d]|Table\s+\d)/i.test(text);
+}
+"#;
+        let diags = check_delimiter_balance(Path::new("regex.ts"), code, LanguageKind::TypeScript);
+        assert!(diags.is_empty(), "return 뒤 정규식 리터럴 오탐: {diags:?}");
+    }
+
+    #[test]
+    fn utf16_le_bom_source_is_decoded_without_syntax_false_positives() {
+        let src = "/**\n * 1) doc\n */\nexport const ok = (1 + 2);\n";
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for u in src.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let unit = parse_file(
+            Path::new("utf16.ts"),
+            "utf16.ts",
+            LanguageKind::TypeScript,
+            &bytes,
+            String::new(),
+        );
+        assert!(
+            unit.syntax_diagnostics.is_empty(),
+            "UTF-16 LE BOM 파싱 오탐: {:?}",
+            unit.syntax_diagnostics
+        );
+    }
 }

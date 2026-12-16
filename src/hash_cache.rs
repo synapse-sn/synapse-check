@@ -10,13 +10,14 @@ use crate::diagnostic::{Diagnostic, Severity, Span};
 /// `synapse-core` FIPS 180-4 SHA-256 위임 (중복 제거 · 외부 크레이트 0개)
 pub use synapse_core::sha256::sha256_hex;
 
-/// 캐시된 파일별 진단 기록 (mtime + size 1차 메타데이터 Fast Path 지원)
+/// 캐시된 파일별 진단·의존성 기록 (mtime + size 1차 메타데이터 Fast Path 및 역의존 blast_radius 지원)
 #[derive(Debug, Clone)]
 pub struct CachedFileEntry {
     pub sha256: String,
     pub size: u64,
     pub mtime_sec: u64,
     pub diagnostics: Vec<Diagnostic>,
+    pub deps: Vec<String>,
 }
 
 /// 증분 검증 캐시 저장소
@@ -49,8 +50,16 @@ impl IncrementalCache {
                             size,
                             mtime_sec,
                             diagnostics: Vec::new(),
+                            deps: Vec::new(),
                         },
                     );
+                }
+            } else if line.starts_with("E\t") {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() >= 3 {
+                    if let Some(entry) = entries.get_mut(parts[1]) {
+                        entry.deps.push(parts[2].to_string());
+                    }
                 }
             } else if line.starts_with("D\t") {
                 let parts: Vec<&str> = line.split('\t').collect();
@@ -117,7 +126,38 @@ impl IncrementalCache {
                 buf.push_str(&safe_msg);
                 buf.push('\n');
             }
+            for dep in &entry.deps {
+                buf.push_str("E\t");
+                buf.push_str(file_key);
+                buf.push('\t');
+                buf.push_str(dep);
+                buf.push('\n');
+            }
         }
         fs::write(&path, buf).map_err(|e| format!("캐시 파일 저장 실패: {e}"))
+    }
+
+    /// 캐시된 import 간선으로 변경 파일 집합의 역의존 영향 반경(`blast_radius`) 계산
+    pub fn expand_blast_radius(&self, changed_rel_paths: &[String]) -> std::collections::HashSet<String> {
+        let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (src, entry) in &self.entries {
+            for target in &entry.deps {
+                rev.entry(target.as_str()).or_default().push(src.as_str());
+            }
+        }
+        let mut visited: std::collections::HashSet<String> =
+            changed_rel_paths.iter().cloned().collect();
+        let mut queue: std::collections::VecDeque<String> =
+            changed_rel_paths.iter().cloned().collect();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(importers) = rev.get(cur.as_str()) {
+                for &imp in importers {
+                    if visited.insert(imp.to_string()) {
+                        queue.push_back(imp.to_string());
+                    }
+                }
+            }
+        }
+        visited
     }
 }

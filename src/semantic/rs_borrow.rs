@@ -22,10 +22,178 @@ struct LocalVar {
     borrows_from: Option<(String, bool, usize)>,
 }
 
+/// Rust 소스에서 주석(`//`, 중첩 `/* */`), 일반 문자열(`"..."`), Raw 문자열(`r#"..."#`) 내부를
+/// 줄 번호를 1:1 보존하면서 공백으로 마스킹한다.
+/// (문자열/테스트 픽스처 내부의 가짜 코드에 대한 `RS-BORROW-*` / `RS-TRAIT-*` 오탐 원천 차단)
+pub(crate) fn mask_rust_strings_and_comments(content: &str) -> Vec<String> {
+    let bytes = content.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+
+    while i < n {
+        let ch = bytes[i];
+        if ch == b'\n' {
+            in_line_comment = false;
+            out.push(b'\n');
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if ch == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+                continue;
+            }
+            if ch == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+                continue;
+            }
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+
+        // 주석 시작
+        if ch == b'/' && i + 1 < n {
+            if bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                out.extend_from_slice(b"  ");
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                block_depth = 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+                continue;
+            }
+        }
+
+        // Rust Raw 문자열 (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
+        let raw_r_pos = if ch == b'r' {
+            Some(i)
+        } else if (ch == b'b' || ch == b'c') && i + 1 < n && bytes[i + 1] == b'r' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_idx) = raw_r_pos {
+            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = r_idx + 1;
+                let mut hashes = 0usize;
+                while j < n && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'"' {
+                    // 시작 마커를 `""`로 치환하고 내부는 개행만 보존한 공백으로 마스킹
+                    out.push(b'"');
+                    j += 1;
+                    while j < n {
+                        if bytes[j] == b'\n' {
+                            out.push(b'\n');
+                            j += 1;
+                            continue;
+                        }
+                        if bytes[j] == b'"' {
+                            let mut k = 0usize;
+                            while k < hashes && j + 1 + k < n && bytes[j + 1 + k] == b'#' {
+                                k += 1;
+                            }
+                            if k == hashes {
+                                out.push(b'"');
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        out.push(b' ');
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        // 일반 문자열 리터럴 (`"..."`)
+        if ch == b'"' {
+            out.push(b'"');
+            i += 1;
+            while i < n {
+                let c = bytes[i];
+                if c == b'\n' {
+                    out.push(b'\n');
+                    i += 1;
+                    continue;
+                }
+                if c == b'\\' && i + 1 < n {
+                    if bytes[i + 1] == b'\n' {
+                        out.push(b' ');
+                        out.push(b'\n');
+                    } else {
+                        out.extend_from_slice(b"  ");
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    out.push(b'"');
+                    i += 1;
+                    break;
+                }
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        // 문자 리터럴 (`'a'`, `'\n'`, `'\x7f'`) 스킵 (라이프타임 `'a`는 보존)
+        if ch == b'\'' {
+            if i + 2 < n && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                out.extend_from_slice(b"' '");
+                i += 3;
+                continue;
+            }
+            if i + 1 < n && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < n && j < i + 12 && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'\'' {
+                    out.extend_from_slice(b"' '");
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out)
+        .lines()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Rust 파일 내 모든 함수 본문에 대해 NLL 소유권·대여·수명 검사 수행
 pub fn check_rust_borrow(unit: &ParsedUnit) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    let lines: Vec<&str> = unit.content.lines().collect();
+    let masked = mask_rust_strings_and_comments(&unit.content);
+    let lines: Vec<&str> = masked.iter().map(|s| s.as_str()).collect();
     let mut i = 0usize;
 
     while i < lines.len() {
@@ -156,11 +324,12 @@ fn analyze_function_body(
                 if let Some((_, rhs_raw)) = after_mut.split_once('=') {
                     let rhs = rhs_raw.trim().trim_end_matches(';').trim();
 
-                    // A) 가변 대여 `let r = &mut target;` (슬라이스 인덱싱 `&mut arr[i]`는 제외)
+                    // A) 가변 대여 `let r = &mut target;` (슬라이스 인덱싱 `&mut arr[i]` 및 필드 재대여 `&mut s.field` 제외)
                     if let Some(t_rest) = rhs.strip_prefix("&mut ") {
                         if let Some(target) = take_ident(t_rest) {
-                            let is_indexed = t_rest[target.len()..].trim_start().starts_with('[');
-                            if !is_indexed && target != var_name {
+                            let after_target = t_rest[target.len()..].trim_start();
+                            let is_sub_access = after_target.starts_with('[') || after_target.starts_with('.');
+                            if !is_sub_access && target != var_name {
                                 check_borrow_target(
                                     unit,
                                     &locals,
@@ -178,7 +347,7 @@ fn analyze_function_body(
                                     is_copy: false,
                                     scope_depth,
                                     moved_at: None,
-                                    borrows_from: (!is_indexed).then_some((target, true, line_no)),
+                                    borrows_from: (!is_sub_access).then_some((target, true, line_no)),
                                 },
                             );
                             update_scope_depth(line, &mut scope_depth, &mut locals);
@@ -218,8 +387,27 @@ fn analyze_function_body(
                         }
                     }
 
-                    // C) 이동(Move): `let b = a;` (동명 섀도잉 `let a = a;` 제외)
-                    if is_plain_ident(rhs) && rhs != var_name {
+                    // C) 이동(Move): `let b = a;` (동명 섀도잉 `let a = a;` 및 멀티라인 메서드 체인 `let b = a\n .iter()` 제외)
+                    let continues_chain = !rhs_raw.trim().ends_with(';')
+                        && lines
+                            .iter()
+                            .skip(idx + 1)
+                            .take(end_idx.saturating_sub(idx))
+                            .map(|l| l.trim())
+                            .find(|l| !l.is_empty())
+                            .is_some_and(|next| {
+                                next.starts_with('.')
+                                    || next.starts_with("as ")
+                                    || next.starts_with('?')
+                                    || next.starts_with('+')
+                                    || next.starts_with('-')
+                                    || next.starts_with('*')
+                                    || next.starts_with('/')
+                                    || next.starts_with("&&")
+                                    || next.starts_with("||")
+                            });
+
+                    if is_plain_ident(rhs) && rhs != var_name && !continues_chain {
                         if let Some(src_var) = locals.get_mut(rhs) {
                             if let Some(prev_move) = src_var.moved_at {
                                 report_use_after_move(unit, rhs, prev_move, line_no, diags);
@@ -245,7 +433,12 @@ fn analyze_function_body(
                     }
 
                     let is_copy = infer_rust_is_copy(after_mut, rhs);
-                    let is_mut_ref_type = after_mut.contains("&mut ");
+                    let is_mut_ref_type = after_mut.contains("&mut ")
+                        || rhs.contains("_mut(")
+                        || rhs.contains(".as_mut(")
+                        || rhs.contains(".borrow_mut(")
+                        || rhs.contains(".lock(")
+                        || rhs.contains(".write(");
                     locals.insert(
                         var_name,
                         LocalVar {
@@ -531,4 +724,71 @@ fn extract_identifiers(line: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::LanguageKind;
+    use std::path::PathBuf;
+
+    fn run_rs_borrow(code: &str) -> Vec<Diagnostic> {
+        let unit = ParsedUnit {
+            path: PathBuf::from("test.rs"),
+            rel_path: "test.rs".to_string(),
+            lang: LanguageKind::Rust,
+            sha256: String::new(),
+            content: code.to_string(),
+            imports: Vec::new(),
+            symbols: Vec::new(),
+            syntax_diagnostics: Vec::new(),
+            ignore_markers: Vec::new(),
+        };
+        check_rust_borrow(&unit)
+    }
+
+    #[test]
+    fn raw_string_fixture_is_not_checked_as_rust_code() {
+        let code = r##"
+fn test_fixture() {
+    let sample = r#"
+        let x = 1;
+        x = 2;
+    "#;
+    let _ = sample;
+}
+"##;
+        let diags = run_rs_borrow(code);
+        assert!(diags.is_empty(), "Raw 문자열 내부 코드 오탐: {diags:?}");
+    }
+
+    #[test]
+    fn multiline_method_chain_is_not_treated_as_move() {
+        let code = r#"
+fn process() {
+    let mut comp_h = Vec::new();
+    let long_hs: Vec<i32> = comp_h
+        .iter()
+        .copied()
+        .collect();
+    let _n = comp_h.len();
+    let _m = long_hs.len();
+}
+"#;
+        let diags = run_rs_borrow(code);
+        assert!(diags.is_empty(), "멀티라인 메서드 체인을 Move로 오인: {diags:?}");
+    }
+
+    #[test]
+    fn mut_ref_return_field_reborrow_is_allowed() {
+        let code = r#"
+fn update(&mut self, id: usize) {
+    let exp_mut = self.expert_mut(id);
+    let ctc_mut = &mut exp_mut.ctc_head;
+    let _ = ctc_mut;
+}
+"#;
+        let diags = run_rs_borrow(code);
+        assert!(diags.is_empty(), "가변 참조 반환값의 필드 재대여 오탐: {diags:?}");
+    }
 }

@@ -149,13 +149,43 @@ impl CheckEngine {
                     });
                 let mut c_hit = meta_hit_count;
                 let mut items = Vec::with_capacity(dirty_indices.len());
+                let mut confirmed_changed_rels: Vec<String> = Vec::new();
                 for item in hashed_dirty {
                     if let Ok((idx, bytes, hash, hit)) = item {
                         if hit {
                             c_hit += 1;
                             meta_hit_flags[idx] = true;
                         } else {
+                            confirmed_changed_rels.push(files[idx].rel_path.clone());
                             items.push((idx, bytes, hash));
+                        }
+                    }
+                }
+                // 역의존 영향 반경(`blast_radius`) 전파: 변경 파일을 import하는 역의존 파일도 함께 정밀 재검증
+                if !confirmed_changed_rels.is_empty() {
+                    let affected = prev_cache.expand_blast_radius(&confirmed_changed_rels);
+                    let mut extra_indices: Vec<usize> = Vec::new();
+                    for (idx, f) in files.iter().enumerate() {
+                        if meta_hit_flags[idx] && affected.contains(&f.rel_path) {
+                            meta_hit_flags[idx] = false;
+                            c_hit = c_hit.saturating_sub(1);
+                            extra_indices.push(idx);
+                        }
+                    }
+                    if !extra_indices.is_empty() {
+                        let extra_loaded: Vec<Result<(usize, Vec<u8>, String), String>> =
+                            pool::parallel_map(&extra_indices, self.config.threads, |&idx| {
+                                let f = &files[idx];
+                                let bytes = read_file_capped(&f.path, f.lang)?;
+                                let hash = prev_cache
+                                    .entries
+                                    .get(&f.rel_path)
+                                    .map(|e| e.sha256.clone())
+                                    .unwrap_or_else(|| hash_cache::sha256_hex(&bytes));
+                                Ok((idx, bytes, hash))
+                            });
+                        for res in extra_loaded.into_iter().flatten() {
+                            items.push(res);
                         }
                     }
                 }
@@ -251,7 +281,7 @@ impl CheckEngine {
                     }
                 }
             }
-            (diags, sem_summary, Some(units))
+            (diags, sem_summary, Some((units, dep_graph.edges)))
         };
 
         diagnostics.sort_by(|a, b| {
@@ -265,7 +295,7 @@ impl CheckEngine {
 
         // Stage 6: 증분 캐시 갱신 (All-Hit 시 디스크 쓰기 완전 생략, 부분 증분 시 기존 캐시 + 변경분 병합)
         if self.config.use_cache && !all_cache_hit {
-            if let Some(ref units) = units_opt {
+            if let Some((ref units, ref edges_map)) = units_opt {
                 let mut next_cache = hash_cache::IncrementalCache {
                     config_fingerprint: cfg_fp,
                     entries: HashMap::with_capacity(total_files),
@@ -305,6 +335,7 @@ impl CheckEngine {
                             size,
                             mtime_sec,
                             diagnostics: by_file.remove(&u.rel_path).unwrap_or_default(),
+                            deps: edges_map.get(&u.rel_path).cloned().unwrap_or_default(),
                         },
                     );
                 }
@@ -329,7 +360,7 @@ impl CheckEngine {
 
         let ignored_rules: Vec<String> = units_opt
             .as_ref()
-            .map(|units| {
+            .map(|(units, _)| {
                 units
                     .iter()
                     .flat_map(|u| u.ignore_markers.iter().map(|(_, r)| r.clone()))

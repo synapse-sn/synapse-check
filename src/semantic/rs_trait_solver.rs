@@ -6,6 +6,7 @@ use crate::config::RuleCategory;
 use crate::diagnostic::{extract_line_snippet, Diagnostic, Severity, Span};
 use crate::parsers::clike::{strip_inline_comment, take_ident};
 use crate::parsers::{LanguageKind, ParsedUnit};
+use crate::semantic::rs_borrow::mask_rust_strings_and_comments;
 
 /// 프로젝트 전체 Rust `trait` 정의를 수집하고 모든 `impl Trait for Type` 구현 완전성을 검증
 pub fn check_rust_traits(units: &[ParsedUnit]) -> (Vec<Diagnostic>, usize) {
@@ -14,9 +15,10 @@ pub fn check_rust_traits(units: &[ParsedUnit]) -> (Vec<Diagnostic>, usize) {
     // (type_name, trait_name) 구현 집합
     let mut implemented_pairs: HashSet<(String, String)> = HashSet::new();
 
-    // 1단계: 프로젝트 내 모든 `trait`의 필수 메서드 수집
+    // 1단계: 프로젝트 내 모든 `trait`의 필수 메서드 수집 (문자열/주석 마스킹 적용)
     for u in units.iter().filter(|u| u.lang == LanguageKind::Rust) {
-        let lines: Vec<&str> = u.content.lines().collect();
+        let masked = mask_rust_strings_and_comments(&u.content);
+        let lines: Vec<&str> = masked.iter().map(|s| s.as_str()).collect();
         let mut i = 0;
         while i < lines.len() {
             let line = strip_inline_comment(lines[i]).trim();
@@ -58,9 +60,10 @@ pub fn check_rust_traits(units: &[ParsedUnit]) -> (Vec<Diagnostic>, usize) {
     let trait_count = required_methods.len();
     let mut diags = Vec::new();
 
-    // 2단계: 모든 `impl Trait for Type` 블록의 필수 메서드 구현 여부 검증
+    // 2단계: 모든 `impl Trait for Type` 블록의 필수 메서드 구현 여부 검증 (문자열/주석 마스킹 적용)
     for u in units.iter().filter(|u| u.lang == LanguageKind::Rust) {
-        let lines: Vec<&str> = u.content.lines().collect();
+        let masked = mask_rust_strings_and_comments(&u.content);
+        let lines: Vec<&str> = masked.iter().map(|s| s.as_str()).collect();
         let mut i = 0;
         while i < lines.len() {
             let line = strip_inline_comment(lines[i]).trim();

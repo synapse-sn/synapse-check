@@ -79,21 +79,13 @@ pub fn compute_hotspots(history: &[TelemetryRecord], top_n: usize) -> Vec<Hotspo
 }
 
 fn compute_ema_risk_map(history: &[TelemetryRecord]) -> HashMap<String, (u64, usize)> {
-    // rel_path -> (ema_x1000, failure_count)
-    let mut map: HashMap<String, (u64, usize)> = HashMap::new();
-    for rec in history {
-        // 기존 항목 감쇠
-        for (ema, _) in map.values_mut() {
-            *ema = (*ema * (EMA_ALPHA_DEN - EMA_ALPHA_NUM)) / EMA_ALPHA_DEN;
-        }
-        // 이번 실행에서 실패한 파일에 EMA 가중치 가산
-        for f in &rec.failing_files {
-            let entry = map.entry(f.clone()).or_insert((0, 0));
-            entry.0 += (1000 * EMA_ALPHA_NUM) / EMA_ALPHA_DEN;
-            entry.1 += 1;
-        }
-    }
-    map
+    synapse_core::compute_ema_risk_map(
+        history
+            .iter()
+            .map(|r| r.failing_files.iter().map(|s| s.as_str())),
+        EMA_ALPHA_NUM,
+        EMA_ALPHA_DEN,
+    )
 }
 
 /// 3) 시계열 추세 & Z-Score 속도 회귀 / 품질 드리프트 이상 탐지
