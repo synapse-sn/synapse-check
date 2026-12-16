@@ -103,19 +103,64 @@ impl CheckEngine {
         let cache_config_matches =
             self.config.use_cache && !self.config.rebuild_index && prev_cache.config_fingerprint == cfg_fp;
 
-        // 0-Read Metadata Fast Path: 모든 파일의 (size, mtime_sec)가 이전 캐시와 100% 일치하면 파일 I/O + SHA-256 + 파싱 전부 스킵!
+        // 0-Read Metadata Fast Path: 파일별 (size, mtime_sec) 일치 여부 분류
+        let mut meta_hit_flags: Vec<bool> = vec![false; total_files];
+        let mut meta_hit_count = 0usize;
+        if cache_config_matches && total_files > 0 {
+            for (idx, f) in files.iter().enumerate() {
+                if prev_cache.entries.get(&f.rel_path).is_some_and(|e| {
+                    e.mtime_sec > 0 && e.size == f.size && e.mtime_sec == f.mtime_sec
+                }) {
+                    meta_hit_flags[idx] = true;
+                    meta_hit_count += 1;
+                }
+            }
+        }
         let meta_all_hit = cache_config_matches
             && total_files > 0
+            && meta_hit_count == total_files
+            && prev_cache.entries.len() == total_files;
+
+        // 부분 증분 0-Read Fast Path: 동일 파일 집합에서 일부(<=25%)만 수정된 경우 미변경 파일 I/O·파싱 완전 스킵
+        let partial_incremental = !meta_all_hit
+            && cache_config_matches
+            && total_files >= 8
             && prev_cache.entries.len() == total_files
-            && files.iter().all(|f| {
-                prev_cache.entries.get(&f.rel_path).is_some_and(|e| {
-                    e.mtime_sec > 0 && e.size == f.size && e.mtime_sec == f.mtime_sec
-                })
-            });
+            && meta_hit_count > 0
+            && (total_files - meta_hit_count) * 4 <= total_files;
 
         let (cached_files, all_cache_hit, loaded_items): (usize, bool, Vec<(usize, Vec<u8>, String)>) =
             if meta_all_hit {
                 (total_files, true, Vec::new())
+            } else if partial_incremental {
+                let dirty_indices: Vec<usize> = (0..total_files)
+                    .filter(|&i| !meta_hit_flags[i])
+                    .collect();
+                let hashed_dirty: Vec<Result<(usize, Vec<u8>, String, bool), String>> =
+                    pool::parallel_map(&dirty_indices, self.config.threads, |&idx| {
+                        let f = &files[idx];
+                        let bytes = read_file_capped(&f.path, f.lang)?;
+                        let hash = hash_cache::sha256_hex(&bytes);
+                        let cache_hit = prev_cache
+                            .entries
+                            .get(&f.rel_path)
+                            .is_some_and(|e| e.sha256 == hash);
+                        Ok((idx, bytes, hash, cache_hit))
+                    });
+                let mut c_hit = meta_hit_count;
+                let mut items = Vec::with_capacity(dirty_indices.len());
+                for item in hashed_dirty {
+                    if let Ok((idx, bytes, hash, hit)) = item {
+                        if hit {
+                            c_hit += 1;
+                            meta_hit_flags[idx] = true;
+                        } else {
+                            items.push((idx, bytes, hash));
+                        }
+                    }
+                }
+                let all_hit = items.is_empty();
+                (c_hit, all_hit, items)
             } else {
                 // Stage 2: 병렬 파일 읽기 + (캐시 활성 시에만) Zero-Copy SHA-256 해시 계산
                 let need_hash = self.config.use_cache;
@@ -161,7 +206,7 @@ impl CheckEngine {
             }
             (cached_diags, SemanticSummary::default(), None)
         } else {
-            // Stage 3: 순수 std 병렬 스레드 풀로 11대 체커 파싱
+            // Stage 3: 순수 std 병렬 스레드 풀로 변경 대상 파일 파싱
             let units: Vec<ParsedUnit> =
                 pool::parallel_map(&loaded_items, self.config.threads, |(idx, bytes, hash)| {
                     let f = &files[*idx];
@@ -187,6 +232,17 @@ impl CheckEngine {
                 summary
             };
 
+            // 부분 증분 모드에서는 미변경(0-Read) 파일의 캐시 진단을 병합
+            if partial_incremental {
+                for (idx, f) in files.iter().enumerate() {
+                    if meta_hit_flags[idx] {
+                        if let Some(entry) = prev_cache.entries.get(&f.rel_path) {
+                            diags.extend(entry.diagnostics.iter().cloned());
+                        }
+                    }
+                }
+            }
+
             // `--strict` 모드에서는 Warning을 Error로 승격
             if self.config.strict {
                 for d in &mut diags {
@@ -207,13 +263,22 @@ impl CheckEngine {
 
         let duration_ms = t0.elapsed().as_millis() as u64;
 
-        // Stage 6: 증분 캐시 갱신 (All-Hit 시 디스크 쓰기 완전 생략)
+        // Stage 6: 증분 캐시 갱신 (All-Hit 시 디스크 쓰기 완전 생략, 부분 증분 시 기존 캐시 + 변경분 병합)
         if self.config.use_cache && !all_cache_hit {
             if let Some(ref units) = units_opt {
                 let mut next_cache = hash_cache::IncrementalCache {
                     config_fingerprint: cfg_fp,
-                    entries: HashMap::with_capacity(units.len()),
+                    entries: HashMap::with_capacity(total_files),
                 };
+                if partial_incremental {
+                    for (idx, f) in files.iter().enumerate() {
+                        if meta_hit_flags[idx] {
+                            if let Some(entry) = prev_cache.entries.get(&f.rel_path) {
+                                next_cache.entries.insert(f.rel_path.clone(), entry.clone());
+                            }
+                        }
+                    }
+                }
                 let mut by_file: HashMap<String, Vec<Diagnostic>> = HashMap::new();
                 for d in &diagnostics {
                     let rel = d

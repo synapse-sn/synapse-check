@@ -1,0 +1,9 @@
+[package]
+name = "synapse-core"
+version = "0.1.0"
+edition = "2021"
+description = "Synapse 0-Dep 순수 Rust std 공통 코어 (락프리 Work-Stealing 풀 · FIPS 180-4 SHA-256)"
+license = "MIT"
+
+[dependencies]
+# 핵심 불변식: 외부 크레이트 0개 (100% 순수 Rust std 전용)

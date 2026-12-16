@@ -96,16 +96,20 @@ impl TimeSeriesStore {
         fs::create_dir_all(&dir).map_err(|e| format!("시계열 디렉토리 생성 실패: {e}"))?;
         let path = dir.join(TELEMETRY_FILE_NAME);
 
-        // 레코드 수가 상한을 초과하면 최근 구간만 유지하도록 컴팩션
-        let existing = Self::load(root);
-        if existing.records.len() >= TELEMETRY_MAX_RECORDS {
-            let keep_from = existing.records.len() - (TELEMETRY_MAX_RECORDS / 2);
-            let mut buf = String::new();
-            for r in &existing.records[keep_from..] {
-                buf.push_str(&r.serialize_line());
+        // O(1) 빠른 경로: 파일 크기가 컴팩션 임계치(512KB) 미만이면 전량 로드 없이 즉시 append
+        const COMPACT_TRIGGER_BYTES: u64 = 512 * 1024;
+        let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if file_size >= COMPACT_TRIGGER_BYTES {
+            let existing = Self::load(root);
+            if existing.records.len() >= TELEMETRY_MAX_RECORDS {
+                let keep_from = existing.records.len() - (TELEMETRY_MAX_RECORDS / 2);
+                let mut buf = String::new();
+                for r in &existing.records[keep_from..] {
+                    buf.push_str(&r.serialize_line());
+                }
+                buf.push_str(&rec.serialize_line());
+                return fs::write(&path, buf).map_err(|e| format!("시계열 컴팩션 실패: {e}"));
             }
-            buf.push_str(&rec.serialize_line());
-            return fs::write(&path, buf).map_err(|e| format!("시계열 컴팩션 실패: {e}"));
         }
 
         let mut file = OpenOptions::new()

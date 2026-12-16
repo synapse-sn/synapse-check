@@ -2,7 +2,6 @@
 name = "synapse-check"
 version = "0.1.0"
 edition = "2021"
-repository = "https://github.com/synapse-sn/synapse-check"
 description = "외부 의존성 0개(순수 Rust std) 다중언어 심층 컴파일러 검증기 · NLL 소유권/트레이트/TS 타입추론 · 시계열 자기 개선 듀얼 크레이트"
 license = "MIT"
 keywords = ["compiler", "linter", "static-analysis", "borrow-checker", "zero-dependency"]
@@ -17,10 +16,5 @@ name = "synapse-check"
 path = "src/main.rs"
 
 [dependencies]
-# 핵심 불변식: 외부 크레이트 0개 (100% 순수 Rust std 전용)
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-strip = true
+# 핵심 불변식: 외부 크레이트 0개 (워크스페이스 내부 0-Dep synapse-core만 참조)
+synapse-core = { path = "core" }
